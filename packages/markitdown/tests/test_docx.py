@@ -6,6 +6,7 @@ import io
 import os
 import re
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, BinaryIO, Callable, Optional
 from unittest.mock import Mock
@@ -482,7 +483,9 @@ def styles_xml(request: pytest.FixtureRequest) -> bytes:
   <{prefix}:style {prefix}:type="paragraph" {prefix}:styleId="Normal">
     <{prefix}:name {prefix}:val="Normal"/>
   </{prefix}:style>
-</{prefix}:styles>""".encode("utf-8")
+</{prefix}:styles>""".encode(
+        "utf-8"
+    )
 
 
 def test_valid_styles_are_returned_unchanged(styles_xml: bytes) -> None:
@@ -1590,6 +1593,831 @@ def test_convert_docx_with_style_missing_type(tmp_path):
         in result.markdown
     )
     assert "# Abstract" in result.markdown
+
+
+# Heading numbers
+
+# Expected labels in this section were read from Microsoft Word (16.0) through
+# Range.ListFormat.ListString on equivalent documents, not derived from the
+# implementation. test_files/numbered_headings.docx was written by Word itself.
+
+
+def _level(
+    index: int,
+    number_format: str = "decimal",
+    text: Optional[str] = None,
+    *,
+    start: Optional[int] = 1,
+    extra: str = "",
+) -> str:
+    if text is None:
+        text = ".".join(f"%{i + 1}" for i in range(index + 1))
+    start_xml = "" if start is None else f'<w:start w:val="{start}"/>'
+    return (
+        f'<w:lvl w:ilvl="{index}">{start_xml}<w:numFmt w:val="{number_format}"/>'
+        f'{extra}<w:lvlText w:val="{text}"/></w:lvl>'
+    )
+
+
+def _abstract(abstract_id: int, *content: str) -> str:
+    return f'<w:abstractNum w:abstractNumId="{abstract_id}">{"".join(content)}</w:abstractNum>'
+
+
+def _num(num_id: int, abstract_id: int = 0, **start_overrides: int) -> str:
+    """Overrides are keyed by level, e.g. l0=5 restarts level 0 at 5."""
+    overrides = "".join(
+        f'<w:lvlOverride w:ilvl="{key[1:]}"><w:startOverride w:val="{value}"/></w:lvlOverride>'
+        for key, value in start_overrides.items()
+    )
+    return (
+        f'<w:num w:numId="{num_id}"><w:abstractNumId w:val="{abstract_id}"/>'
+        f"{overrides}</w:num>"
+    )
+
+
+def _num_pr(num_id: Optional[int] = None, level: Optional[int] = None) -> str:
+    level_xml = "" if level is None else f'<w:ilvl w:val="{level}"/>'
+    num_xml = "" if num_id is None else f'<w:numId w:val="{num_id}"/>'
+    return f"<w:numPr>{level_xml}{num_xml}</w:numPr>"
+
+
+def _styled(style: str, content: str, properties: str = "") -> str:
+    return _paragraph(
+        f'<w:pPr><w:pStyle w:val="{style}"/>{properties}</w:pPr>{content}'
+    )
+
+
+def _heading(level: int, text: str, num_id: Optional[int] = 1) -> str:
+    """A heading with direct numbering, or numbered by its style if num_id is None."""
+    properties = "" if num_id is None else _num_pr(num_id, level - 1)
+    return _styled(f"Heading{level}", _text(text), properties)
+
+
+def _style(
+    style_id: str,
+    name: str,
+    properties: str = "",
+    *,
+    based_on: Optional[str] = None,
+    kind: str = "paragraph",
+) -> str:
+    base = "" if based_on is None else f'<w:basedOn w:val="{based_on}"/>'
+    return (
+        f'<w:style w:type="{kind}" w:styleId="{style_id}"><w:name w:val="{name}"/>'
+        f"{base}<w:pPr>{properties}</w:pPr></w:style>"
+    )
+
+
+def _linked(index: int, style: str) -> str:
+    return _level(index, extra=f'<w:pStyle w:val="{style}"/>')
+
+
+_HEADING_STYLES = "".join(_style(f"Heading{i}", f"heading {i}") for i in (1, 2, 3))
+_DECIMAL = _abstract(0, _level(0), _level(1), _level(2))
+_LINKED = _abstract(0, *(_linked(i, f"Heading{i + 1}") for i in range(3)))
+_WORD_NS = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
+
+
+def _numbered_docx(
+    body: str, numbering: Optional[str], styles: str = _HEADING_STYLES
+) -> io.BytesIO:
+    stream = _docx(body)
+    with zipfile.ZipFile(stream, "a", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("word/styles.xml", f"<w:styles {_WORD_NS}>{styles}</w:styles>")
+        if numbering is not None:
+            archive.writestr(
+                "word/numbering.xml",
+                f"<w:numbering {_WORD_NS}>{numbering}</w:numbering>",
+            )
+    stream.seek(0)
+    return stream
+
+
+def _convert_numbered(stream: BinaryIO, **kwargs: Any) -> str:
+    kwargs.setdefault("docx_heading_numbers", True)
+    return MarkItDown().convert_stream(stream, stream_info=_INFO, **kwargs).markdown
+
+
+def _heading_lines(markdown: str) -> list[str]:
+    return [
+        line.lstrip("#").strip() for line in markdown.split("\n") if line[:1] == "#"
+    ]
+
+
+def test_heading_numbers_in_a_word_authored_document() -> None:
+    path = _FILES / "numbered_headings.docx"
+    default = MarkItDown().convert(path).markdown
+    numbered = MarkItDown().convert(path, docx_heading_numbers=True).markdown
+
+    assert _heading_lines(default) == [
+        "Scope",
+        "Definitions",
+        "Parties",
+        "Terms",
+        "Notices",
+        "Payment",
+        "Schedule",
+        "Invoices",
+    ]
+    assert _heading_lines(numbered) == [
+        "第一章 Scope",
+        "一.1 Definitions",
+        "一.1.1 Parties",
+        "一.1.2 Terms",
+        # The table between these headings holds numbers 一.2 and 一.3.
+        "一.4 Notices",
+        "第二章 Payment",
+        "二.1 Schedule",
+        "二.1.1 Invoices",
+    ]
+    assert "| 一.2 Key | 一.3 Value |" in numbered
+
+
+def test_heading_numbers_are_off_by_default() -> None:
+    body = _heading(1, "Scope") + _heading(2, "Terms")
+    expected = _convert_numbered(_numbered_docx(body, None))
+    stream = _numbered_docx(body, _DECIMAL)
+    default = MarkItDown().convert_stream(stream, stream_info=_INFO).markdown
+
+    assert default == expected == "# Scope\n\n## Terms"
+    stream.seek(0)
+    assert _convert_numbered(stream, docx_heading_numbers=False) == default
+
+
+@pytest.mark.parametrize(
+    "headings, numbering, expected",
+    [
+        pytest.param(
+            [(1, 1), (1, 1), (1, 1)], _DECIMAL + _num(1), "1 2 3", id="single-level"
+        ),
+        pytest.param(
+            [(1, 1), (2, 1), (3, 1), (2, 1), (1, 1), (2, 1)],
+            _DECIMAL + _num(1),
+            "1 1.1 1.1.1 1.2 2 2.1",
+            id="multilevel",
+        ),
+        pytest.param(
+            [(3, 1), (2, 1), (3, 1)],
+            _abstract(0, _level(0, start=4), _level(1, start=6), _level(2, start=8))
+            + _num(1),
+            "4.6.8 4.7 4.7.8",
+            id="custom-start",
+        ),
+        pytest.param(
+            [(1, 1), (2, 1), (1, 1)],
+            _abstract(0, _level(0, start=None), _level(1, start=None)) + _num(1),
+            "0 0.0 1",
+            id="omitted-start-is-zero",
+        ),
+        pytest.param(
+            [(2, 1), (2, 1), (1, 1), (3, 1), (2, 1), (3, 1)],
+            _DECIMAL + _num(1),
+            "1.1 1.2 2 2.1.1 2.2 2.2.1",
+            id="skipped-levels-count-as-used",
+        ),
+        pytest.param(
+            [(1, 1), (1, 2), (2, 1), (2, 2), (1, 1), (1, 2)],
+            _DECIMAL
+            + _abstract(1, _level(0, text="S%1"), _level(1, text="S%1-%2"))
+            + _num(1)
+            + _num(2, 1),
+            "1 S1 1.1 S1-1 2 S2",
+            id="abstract-definitions-are-isolated",
+        ),
+        pytest.param(
+            [(1, 1), (1, 2), (1, 1), (2, 2), (2, 1)],
+            _DECIMAL + _num(1) + _num(2),
+            "1 2 3 3.1 3.2",
+            id="instances-share-their-abstract-counter",
+        ),
+        pytest.param(
+            [(1, 1), (1, 1), (1, 2), (1, 2), (1, 1), (1, 2)],
+            _DECIMAL + _num(1) + _num(2, l0=10),
+            "1 2 10 11 12 13",
+            id="start-override-applies-once",
+        ),
+        pytest.param(
+            [(1, 1), (2, 1), (2, 2), (2, 2), (1, 2), (2, 2), (1, 1), (2, 1)],
+            _DECIMAL + _num(1) + _num(2, l1=7),
+            "1 1.1 1.7 1.8 2 2.7 3 3.1",
+            id="start-override-on-a-lower-level",
+        ),
+        pytest.param(
+            [(1, 1), (2, 1), (3, 2), (2, 2), (1, 2), (2, 2), (3, 2)],
+            _DECIMAL + _num(1) + _num(2, l0=5, l1=7, l2=9),
+            "1 1.1 1.1.9 1.2 2 2.7 2.7.9",
+            id="start-overrides-restart-only-the-first-level-used",
+        ),
+        pytest.param(
+            [(1, 1), (2, 1), (1, 2), (2, 1), (2, 2), (1, 1), (2, 2)],
+            _DECIMAL + _num(1) + _num(2, l0=5, l1=7, l2=9),
+            "1 1.1 5 5.7 5.8 6 6.1",
+            id="restarting-instance-sets-lower-starts",
+        ),
+        pytest.param(
+            [(1, 1), (2, 1), (3, 2), (2, 2), (2, 1)],
+            _DECIMAL + _num(1) + _num(2, l1=7),
+            "1 1.1 1.1.1 1.7 1.8",
+            id="start-override-waits-for-its-level",
+        ),
+        pytest.param(
+            [(1, 1), (2, 1), (2, 1), (1, 1), (2, 1)],
+            _abstract(0, _level(0), _level(1, extra='<w:lvlRestart w:val="0"/>'))
+            + _num(1),
+            "1 1.1 1.2 2 2.3",
+            id="level-never-restarts",
+        ),
+        pytest.param(
+            [(1, 1), (2, 1), (3, 1), (2, 1), (3, 1), (1, 1), (3, 1), (2, 1), (3, 1)],
+            _abstract(
+                0, _level(0), _level(1), _level(2, extra='<w:lvlRestart w:val="1"/>')
+            )
+            + _num(1),
+            "1 1.1 1.1.1 1.2 1.2.2 2 2.1.1 2.2 2.2.2",
+            id="level-restarts-after-chapter-only",
+        ),
+        pytest.param(
+            [(1, 1), (2, 1), (1, 1), (2, 1)],
+            _abstract(
+                0,
+                _level(0, "upperRoman", "Article %1."),
+                _level(1, "decimalZero", "Section %1.%2", extra="<w:isLgl/>"),
+            )
+            + _num(1),
+            "Article I.|Section 1.01|Article II.|Section 2.01",
+            id="legal-numbering",
+        ),
+        pytest.param(
+            [(1, 1), (2, 1), (3, 1), (2, 1), (1, 1), (2, 1)],
+            _abstract(
+                0,
+                _level(0, "chineseCountingThousand", "第%1章"),
+                _level(1),
+                _level(2, "lowerLetter", "(%3)"),
+            )
+            + _num(1),
+            "第一章 一.1 (a) 一.2 第二章 二.1",
+            id="mixed-formats",
+        ),
+        pytest.param(
+            [(1, 1), (1, 2), (1, 2), (1, 1)],
+            _DECIMAL
+            + _num(1)
+            + '<w:num w:numId="2"><w:abstractNumId w:val="0"/><w:lvlOverride w:ilvl="0">'
+            + _level(0, "upperRoman", "%1)", start=4)
+            + "</w:lvlOverride></w:num>",
+            "1 II) III) 4",
+            id="level-override-changes-format-not-count",
+        ),
+        pytest.param(
+            [(1, 1), (1, 2), (1, 2), (1, 1)],
+            _DECIMAL
+            + _num(1)
+            + '<w:num w:numId="2"><w:abstractNumId w:val="0"/><w:lvlOverride w:ilvl="0">'
+            + '<w:startOverride w:val="8"/>'
+            + _level(0, "upperRoman", "%1)", start=4)
+            + "</w:lvlOverride></w:num>",
+            "1 IV) V) 6",
+            id="replacement-level-start-wins",
+        ),
+    ],
+)
+def test_heading_number_sequences(
+    headings: list[tuple[int, int]], numbering: str, expected: str
+) -> None:
+    body = "".join(_heading(level, "", num_id) for level, num_id in headings)
+    body = body.replace('<w:t xml:space="preserve"></w:t>', "<w:t>@</w:t>")
+    labels = [
+        line.removesuffix("@").strip()
+        for line in _heading_lines(_convert_numbered(_numbered_docx(body, numbering)))
+    ]
+    assert labels == expected.split("|" if "|" in expected else " ")
+
+
+@pytest.mark.parametrize(
+    "number_format, expected",
+    [
+        ("decimal", {0: "0", 1: "1", 32767: "32767"}),
+        ("decimalZero", {0: "00", 9: "09", 10: "10", 100: "100"}),
+        ("upperRoman", {4: "IV", 49: "XLIX", 1234: "MCCXXXIV", 4001: "MMMMI"}),
+        ("lowerRoman", {9: "ix", 3999: "mmmcmxcix"}),
+        ("upperLetter", {1: "A", 26: "Z", 27: "AA", 53: "AAA", 780: "Z" * 30}),
+        ("lowerLetter", {28: "bb", 52: "zz"}),
+        (
+            "chineseCounting",
+            {
+                0: "○",
+                10: "十",
+                19: "十九",
+                20: "二十",
+                99: "九十九",
+                100: "一○○",
+                205: "二○五",
+            },
+        ),
+        (
+            "chineseCountingThousand",
+            {
+                0: "〇",
+                10: "十",
+                21: "二十一",
+                101: "一百〇一",
+                110: "一百一十",
+                1001: "一千〇一",
+                1010: "一千〇一十",
+                10100: "一万〇一百",
+                12345: "一万二千三百四十五",
+            },
+        ),
+        (
+            "japaneseCounting",
+            {11: "十一", 100: "百", 205: "二百五", 1100: "千百", 10010: "一万十"},
+        ),
+        (
+            "chineseLegalSimplified",
+            {
+                0: "零",
+                10: "壹拾",
+                102: "壹佰零贰",
+                1100: "壹仟壹佰",
+                12345: "壹萬贰仟叁佰肆拾伍",
+            },
+        ),
+        ("ideographTraditional", {1: "甲", 10: "癸", 11: "11"}),
+    ],
+)
+def test_heading_number_formats(number_format: str, expected: dict[int, str]) -> None:
+    numbering = _abstract(0, _level(0, number_format, "%1"))
+    body = ""
+    for num_id, value in enumerate(expected, 1):
+        numbering += _num(num_id, l0=value)
+        body += _heading(1, "@", num_id)
+    lines = _heading_lines(_convert_numbered(_numbered_docx(body, numbering)))
+    assert lines == [f"{label} @" for label in expected.values()]
+
+
+@pytest.mark.parametrize(
+    "styles, numbering, expected",
+    [
+        pytest.param(
+            _style("Heading1", "heading 1", _num_pr(1))
+            + _style("Heading2", "heading 2", _num_pr(1, 1)),
+            _LINKED,
+            ["1 a", "1.1 b", "2 c"],
+            id="linked-levels",
+        ),
+        pytest.param(
+            _style("Heading1", "heading 1", _num_pr(1))
+            + _style("Heading2", "heading 2", _num_pr(1, 1)),
+            _DECIMAL,
+            ["1 a", "1.1 b", "2 c"],
+            id="heading-styles-need-no-link",
+        ),
+        pytest.param(
+            _style("Heading1", "heading 1", _num_pr(1))
+            + _style("Heading2", "heading 2", based_on="Heading1"),
+            _LINKED,
+            ["1 a", "2 b", "3 c"],
+            id="inherited",
+        ),
+        pytest.param(
+            _style("Base", "Base", _num_pr(1))
+            + _style("Heading1", "heading 1", based_on="Base")
+            + _style("Heading2", "heading 2", _num_pr(None, 1), based_on="Base"),
+            _abstract(0, _linked(0, "Base"), _level(1)),
+            ["1 a", "1.1 b", "2 c"],
+            id="inherited-instance-with-own-level",
+        ),
+        pytest.param(
+            _style("Heading1", "heading 1", _num_pr(1))
+            + _style("Heading2", "heading 2", _num_pr(0), based_on="Heading1"),
+            _LINKED,
+            ["1 a", "b", "2 c"],
+            id="removed-by-derived-style",
+        ),
+        pytest.param(
+            # Word shows no number when the level belongs to another style.
+            _style("Heading1", "heading 1", _num_pr(1))
+            + _style("Heading2", "heading 2", _num_pr(1)),
+            _LINKED,
+            ["1 a", "b", "2 c"],
+            id="level-linked-to-another-style",
+        ),
+        pytest.param(
+            # An unlinked level numbers only the first style that refers to it.
+            _style("Heading1", "heading 1", _num_pr(1))
+            + _style("Heading2", "heading 2", _num_pr(1)),
+            _DECIMAL,
+            ["1 a", "b", "2 c"],
+            id="level-used-by-an-earlier-style",
+        ),
+        pytest.param(
+            _style("Heading1", "heading 1", _num_pr(1))
+            + _style("Heading2", "heading 2", _num_pr(1), based_on="Heading1"),
+            _DECIMAL,
+            ["1 a", "2 b", "3 c"],
+            id="repeated-by-derived-style",
+        ),
+        pytest.param(
+            # Unlike built-in headings, other styles are numbered only when linked.
+            _style("Base", "Base", _num_pr(1))
+            + _style("Heading1", "heading 1", based_on="Base")
+            + _style("Heading2", "heading 2"),
+            _DECIMAL,
+            ["a", "b", "c"],
+            id="unlinked-custom-style",
+        ),
+        pytest.param(
+            _style("Heading1", "heading 1", _num_pr(1), based_on="Heading2")
+            + _style("Heading2", "heading 2", based_on="Heading1"),
+            _LINKED,
+            ["1 a", "2 b", "3 c"],
+            id="style-cycle",
+        ),
+    ],
+)
+def test_heading_numbers_from_styles(
+    styles: str, numbering: str, expected: list[str]
+) -> None:
+    body = _heading(1, "a", None) + _heading(2, "b", None) + _heading(1, "c", None)
+    markdown = _convert_numbered(_numbered_docx(body, numbering + _num(1), styles))
+    assert _heading_lines(markdown) == expected
+
+
+def test_heading_numbers_combine_paragraph_and_style_properties() -> None:
+    styles = _style("Heading1", "heading 1", _num_pr(1)) + _style(
+        "Heading2", "heading 2", _num_pr(1, 1)
+    )
+    numbering = (
+        _LINKED
+        + _abstract(1, _level(0, text="S%1"), _level(1, text="T%1-%2"))
+        + _num(1)
+        + _num(2, 1)
+    )
+    body = (
+        _styled("Heading1", _text("a"))
+        + _styled("Heading1", _text("level only"), _num_pr(None, 1))
+        + _styled("Heading1", _text("removed"), _num_pr(0))
+        + _styled("Heading2", _text("instance only"), _num_pr(2))
+        + _styled("Heading1", _text("b"))
+    )
+    assert _heading_lines(
+        _convert_numbered(_numbered_docx(body, numbering, styles))
+    ) == ["1 a", "1.1 level only", "removed", "T1-1 instance only", "2 b"]
+
+
+def test_heading_numbers_follow_numbering_style_links() -> None:
+    styles = _HEADING_STYLES + _style(
+        "Outline", "Outline", _num_pr(1), kind="numbering"
+    )
+    numbering = (
+        _abstract(0, '<w:styleLink w:val="Outline"/>', _level(0), _level(1))
+        + _abstract(1, '<w:numStyleLink w:val="Outline"/>')
+        + _num(1)
+        + _num(2, 1)
+    )
+    body = _heading(1, "a", 2) + _heading(2, "b", 2) + _heading(1, "c", 1)
+    assert _heading_lines(
+        _convert_numbered(_numbered_docx(body, numbering, styles))
+    ) == ["1 a", "1.1 b", "1 c"]
+
+
+def test_heading_numbers_continue_across_other_content() -> None:
+    cell = _heading(1, "in table")
+    table = f"<w:tbl><w:tr><w:tc>{cell}</w:tc></w:tr></w:tbl>"
+    control = f'<w:sdt><w:sdtContent>{_heading(1, "in control")}</w:sdtContent></w:sdt>'
+    text_box = _paragraph(
+        '<w:r><w:pict><v:shape xmlns:v="urn:schemas-microsoft-com:vml"><v:textbox>'
+        f'<w:txbxContent>{_heading(1, "in box")}</w:txbxContent>'
+        "</v:textbox></v:shape></w:pict></w:r>"
+    )
+    empty = _styled("Heading1", "", _num_pr(1, 0))
+    mark = '<w:rPr><w:{0} w:id="1" w:author="x"/></w:rPr>'
+    body = (
+        _heading(1, "a")
+        + _paragraph(_text("interlude"))
+        + table
+        + control
+        + text_box
+        # An empty heading takes number 4 in Word but has nothing to label.
+        + empty
+        + _paragraph(f"<w:pPr>{_num_pr(1, 0)}</w:pPr>" + _text("list item"))
+        # A deleted paragraph takes no number.
+        + _styled(
+            "Heading1",
+            '<w:del w:id="2" w:author="x"><w:r><w:delText>gone</w:delText></w:r></w:del>',
+            _num_pr(1, 0) + mark.format("del"),
+        )
+        + _heading(1, "b")
+    )
+    markdown = _convert_numbered(_numbered_docx(body, _DECIMAL + _num(1)))
+    lines = _heading_lines(markdown)
+    assert lines[0] == "1 a"
+    assert "2 in table" in markdown
+    assert "3 in control" in lines
+    assert "in box" in markdown and "4 in box" not in markdown
+    assert "gone" not in markdown
+    assert lines[-1] == "6 b"
+
+
+def _hidden_text(text: str) -> str:
+    return f"<w:r><w:rPr><w:vanish/></w:rPr><w:t>{text}</w:t></w:r>"
+
+
+def test_heading_number_of_paragraphs_joined_by_a_hidden_mark() -> None:
+    # Word's style separator puts a heading and body text in the same line.
+    hidden = _num_pr(1, 0) + "<w:rPr><w:vanish/><w:specVanish/></w:rPr>"
+    body = (
+        _heading(1, "a")
+        + _styled("Heading1", _text("run-in"), hidden)
+        + _paragraph(_text("body"))
+        + _styled("Heading1", _text("first half"), hidden)
+        + _heading(1, "second half")
+        # A paragraph that is hidden as a whole takes no number.
+        + _styled("Heading1", _hidden_text("hidden"), hidden)
+        + _heading(1, "b")
+    )
+    markdown = _convert_numbered(_numbered_docx(body, _DECIMAL + _num(1)))
+    assert _heading_lines(markdown) == [
+        "1 a",
+        "2 run-in",
+        "3 first half",
+        "second half",
+        "hidden",
+        "5 b",
+    ]
+
+
+def test_heading_number_of_text_joined_by_a_deleted_mark() -> None:
+    deleted = '<w:rPr><w:del w:id="1" w:author="x"/></w:rPr>'
+    body = (
+        _heading(1, "a")
+        + _styled("Heading1", _text("first "), _num_pr(1, 0) + deleted)
+        + _heading(1, "second")
+    )
+    markdown = _convert_numbered(_numbered_docx(body, _DECIMAL + _num(1)))
+    assert _heading_lines(markdown) == ["1 a", "2 first second"]
+
+
+@pytest.mark.parametrize(
+    "instruction, expected",
+    [
+        (" LISTNUM \\l 2 ", ["1 a", "1.1 b", "c", "2 d", "2.1 e"]),
+        (" LISTNUM ", ["1 a", "1.1 b", "c", "d", "e"]),
+        (" PAGEREF x ", ["1 a", "1.1 b", "1.2 c", "2 d", "2.1 e"]),
+    ],
+)
+def test_heading_numbers_after_list_fields(
+    instruction: str, expected: list[str]
+) -> None:
+    # These fields advance the numbering from within the text. Word labels c as 1.3.
+    field = _paragraph(
+        f'<w:fldSimple w:instr="{instruction}">{_text("x")}</w:fldSimple>'
+    )
+    body = _heading(1, "a") + _heading(2, "b") + field
+    body += _heading(2, "c") + _heading(1, "d") + _heading(2, "e")
+    markdown = _convert_numbered(_numbered_docx(body, _DECIMAL + _num(1)))
+    assert _heading_lines(markdown) == expected
+
+
+def test_tracked_numbering_changes_use_the_current_properties() -> None:
+    change = (
+        f'<w:pPrChange w:id="1" w:author="x"><w:pPr>{_num_pr(2, 0)}</w:pPr>'
+        "</w:pPrChange>"
+    )
+    body = _styled("Heading1", _text("a"), change) + _heading(1, "b")
+    markdown = _convert_numbered(_numbered_docx(body, _DECIMAL + _num(1) + _num(2)))
+    assert _heading_lines(markdown) == ["a", "1 b"]
+
+
+def test_heading_number_suffix() -> None:
+    numbering = _abstract(
+        0,
+        _level(0, "chineseCounting", "%1、", extra='<w:suff w:val="nothing"/>'),
+        _level(1, extra='<w:suff w:val="space"/>'),
+    ) + _num(1)
+    body = _heading(1, "总则") + _heading(2, "范围")
+    assert _convert_numbered(_numbered_docx(body, numbering)) == ("# 一、总则\n\n## 一.1 范围")
+
+
+def test_heading_number_text_is_literal() -> None:
+    numbering = _abstract(0, _level(0, text="&lt;b&gt;*%1*&amp;")) + _num(1)
+    markdown = _convert_numbered(_numbered_docx(_heading(1, "a"), numbering))
+    assert markdown == r"# <b>\*1\*& a"
+
+
+@pytest.mark.parametrize(
+    "level",
+    [
+        pytest.param(_level(0, "ordinalText"), id="unsupported-format"),
+        pytest.param(_level(0, "bullet", "*"), id="bullet"),
+        pytest.param(
+            '<w:lvl w:ilvl="0"><w:start w:val="1"/>'
+            '<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">'
+            '<mc:Choice Requires="w14"><w:numFmt w:val="custom" w:format="001, 002, 003, ..."/></mc:Choice>'
+            '<mc:Fallback><w:numFmt w:val="decimal"/></mc:Fallback></mc:AlternateContent>'
+            '<w:lvlText w:val="%1"/></w:lvl>',
+            id="custom-format",
+        ),
+        pytest.param(_level(0, text="%1.%2"), id="refers-to-deeper-level"),
+        pytest.param(_level(0, text="%1 %0"), id="invalid-placeholder"),
+        pytest.param(_level(0, text="\uf0b7%1"), id="symbol-font-character"),
+        pytest.param(_level(0, text="%1" + "x" * 255), id="oversized-text"),
+        pytest.param(
+            _level(0, "upperRoman", text="%1" * 100, start=3888), id="oversized-label"
+        ),
+        pytest.param(_level(0, text=""), id="empty-text"),
+        pytest.param(
+            _level(0).replace('<w:lvlText w:val="%1"/>', ""), id="missing-text"
+        ),
+        pytest.param(_level(0, start=-3), id="negative-start"),
+        pytest.param(_level(0, start=10**12), id="huge-start"),
+        pytest.param(
+            _level(0).replace('w:start w:val="1"', 'w:start w:val="x"'),
+            id="invalid-start",
+        ),
+        pytest.param(
+            _level(0, extra='<w:lvlRestart w:val="1"/>'), id="invalid-restart"
+        ),
+        pytest.param("", id="missing-level"),
+    ],
+)
+def test_unreliable_heading_numbers_are_omitted(level: str) -> None:
+    # The second list proves that one unusable definition does not disable others.
+    numbering = (
+        _abstract(0, level, _level(1))
+        + _abstract(1, _level(0, text="S%1"))
+        + _num(1)
+        + _num(2, 1)
+    )
+    body = _heading(1, "a") + _heading(1, "b", 2)
+    markdown = _convert_numbered(_numbered_docx(body, numbering))
+    assert _heading_lines(markdown) == ["a", "S1 b"]
+
+
+@pytest.mark.parametrize("start", ["-1", "x", "99999999999", "32768"])
+def test_invalid_start_override_is_not_guessed(start: str) -> None:
+    numbering = _DECIMAL + _num(1) + _num(2, l0=5).replace('"5"', f'"{start}"')
+    body = _heading(1, "a") + _heading(1, "b", 2) + _heading(1, "c", 2)
+    body += _heading(2, "d") + _heading(1, "e")
+    markdown = _convert_numbered(_numbered_docx(body, numbering))
+    assert _heading_lines(markdown) == ["1 a", "b", "c", "d", "e"]
+
+
+def test_unreliable_parent_number_is_not_guessed() -> None:
+    numbering = _abstract(
+        0, _level(0, "ordinalText"), _level(1), _level(2, text="(%3)")
+    ) + _num(1)
+    body = _heading(1, "a") + _heading(2, "b") + _heading(3, "c")
+    markdown = _convert_numbered(_numbered_docx(body, numbering))
+    assert _heading_lines(markdown) == ["a", "b", "(1) c"]
+
+
+def _assert_not_numbered(stream: BinaryIO) -> None:
+    """Check that the option has no effect on the document passed to Mammoth."""
+    default = pre_process_docx(stream).read()
+    stream.seek(0)
+    enabled = pre_process_docx(stream, heading_numbers=True).read()
+    stream.seek(0)
+    assert _docx_parts(enabled) == _docx_parts(default)
+
+
+def _docx_parts(content: bytes) -> list[tuple[str, bytes]]:
+    with zipfile.ZipFile(io.BytesIO(content)) as archive:
+        return [(name, archive.read(name)) for name in archive.namelist()]
+
+
+# Mammoth cannot open these documents, whether or not headings are numbered.
+_REJECTED_BY_MAMMOTH = ("<w:num>", '<w:num w:numId="1"/>')
+
+
+@pytest.mark.parametrize(
+    "numbering",
+    [
+        pytest.param(None, id="no-part"),
+        pytest.param("", id="empty-part"),
+        pytest.param("<w:num>", id="malformed-xml"),
+        pytest.param(_DECIMAL, id="missing-instance"),
+        pytest.param(_num(1, 7), id="missing-abstract"),
+        pytest.param('<w:num w:numId="1"/>', id="instance-without-abstract"),
+        pytest.param(
+            _abstract(0, '<w:numStyleLink w:val="Loop"/>') + _num(1), id="link-cycle"
+        ),
+    ],
+)
+def test_damaged_numbering_keeps_the_document(numbering: Optional[str]) -> None:
+    styles = _HEADING_STYLES + _style("Loop", "Loop", _num_pr(1), kind="numbering")
+    body = _heading(1, "Scope") + _paragraph(_text("Body"))
+    stream = _numbered_docx(body, numbering, styles)
+    _assert_not_numbered(stream)
+    if numbering not in _REJECTED_BY_MAMMOTH:
+        assert _convert_numbered(stream) == "# Scope\n\nBody"
+
+
+@pytest.mark.parametrize("level", [-1, 9])
+def test_heading_level_out_of_range_is_not_numbered(level: int) -> None:
+    body = _styled("Heading1", _text("a"), _num_pr(1, level)) + _heading(1, "b")
+    markdown = _convert_numbered(_numbered_docx(body, _DECIMAL + _num(1)))
+    assert _heading_lines(markdown) == ["a", "1 b"]
+
+
+def test_heading_numbers_preserve_equations_images_links_and_tables() -> None:
+    link = (
+        '<w:hyperlink w:anchor="there"><w:r><w:t>link</w:t></w:r></w:hyperlink>'
+        '<w:bookmarkStart w:id="1" w:name="there"/><w:bookmarkEnd w:id="1"/>'
+    )
+    equation = "<m:oMath><m:r><m:t>x</m:t></m:r></m:oMath>"
+    strike = "<w:r><w:rPr><w:dstrike/></w:rPr><w:t>old</w:t></w:r>"
+    table = f"<w:tbl><w:tr><w:tc>{_paragraph(_text('cell'))}</w:tc></w:tr></w:tbl>"
+    content = _text("a ") + link + equation + strike + _image()
+    body = _styled("Heading1", content, _num_pr(1, 0)) + table
+
+    default = _convert_numbered(
+        _numbered_docx(body, _DECIMAL + _num(1)), docx_heading_numbers=False
+    )
+    numbered = _convert_numbered(_numbered_docx(body, _DECIMAL + _num(1)))
+    assert "$x$" in default and "~~old~~" in default and "![Image 1]" in default
+    assert numbered == default.replace("# a", "# 1 a", 1)
+
+
+def test_heading_numbers_do_not_alter_other_parts_or_unnumbered_documents() -> None:
+    with (_FILES / "test.docx").open("rb") as stream:
+        _assert_not_numbered(stream)
+    with (_FILES / "numbered_headings.docx").open("rb") as stream:
+        default = _docx_parts(pre_process_docx(stream).read())
+        stream.seek(0)
+        enabled = _docx_parts(pre_process_docx(stream, heading_numbers=True).read())
+    assert [a[0] for a, b in zip(default, enabled) if a != b] == ["word/document.xml"]
+
+
+def test_heading_numbers_do_not_expand_entities(tmp_path: Path) -> None:
+    secret = tmp_path / "secret.txt"
+    secret.write_text("SECRET", encoding="utf-8")
+    numbering = _abstract(0, _level(0, text="%1&e;")) + _num(1)
+    stream = _numbered_docx(_heading(1, "a"), None)
+    with zipfile.ZipFile(stream, "a") as archive:
+        archive.writestr(
+            "word/numbering.xml",
+            f'<!DOCTYPE x [<!ENTITY e SYSTEM "{secret.as_uri()}">]>'
+            f"<w:numbering {_WORD_NS}>{numbering}</w:numbering>",
+        )
+    stream.seek(0)
+    _assert_not_numbered(stream)
+
+
+def test_heading_numbers_read_each_part_once_within_archive_limits() -> None:
+    def stream() -> io.BytesIO:
+        return _numbered_docx(_heading(1, "a"), _DECIMAL + _num(1))
+
+    with zipfile.ZipFile(stream()) as archive:
+        total = sum(entry.file_size for entry in archive.infolist())
+        numbering_size = archive.getinfo("word/numbering.xml").file_size
+
+    with archive_context(_limits(max_total_bytes=10 * total)) as budget:
+        pre_process_docx(stream())
+        default_bytes = budget.bytes_read
+    with archive_context(_limits(max_total_bytes=10 * total)) as budget:
+        pre_process_docx(stream(), heading_numbers=True)
+        assert budget.bytes_read == default_bytes == total
+
+    with pytest.raises(ArchiveLimitExceeded, match="member size"):
+        _convert_numbered(
+            stream(), archive_limits=_limits(max_member_bytes=numbering_size - 1)
+        )
+
+
+def test_heading_number_state_is_local_to_each_conversion() -> None:
+    markitdown = MarkItDown()
+    documents = [
+        _numbered_docx(
+            "".join(_heading(1, "@") for _ in range(20)),
+            _abstract(0, _level(0, start=start)) + _num(1),
+        ).getvalue()
+        for start in range(1, 9)
+    ]
+
+    def convert(index: int) -> list[str]:
+        result = markitdown.convert_stream(
+            io.BytesIO(documents[index]), stream_info=_INFO, docx_heading_numbers=True
+        )
+        return _heading_lines(result.markdown)
+
+    order = [index for index in range(len(documents))] * 4
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        results = list(executor.map(convert, order))
+    for index, lines in zip(order, results):
+        assert lines == [f"{index + 1 + i} @" for i in range(20)]
+
+
+def test_heading_numbers_apply_inside_zip_archives() -> None:
+    stream = _numbered_docx(_heading(1, "a"), _DECIMAL + _num(1))
+    archive = _zip([("inner.docx", stream.getvalue())])
+    markdown = (
+        MarkItDown()
+        .convert_stream(archive, file_extension=".zip", docx_heading_numbers=True)
+        .markdown
+    )
+    assert "# 1 a" in markdown
 
 
 # Archive limits

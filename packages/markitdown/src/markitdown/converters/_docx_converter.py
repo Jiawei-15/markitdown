@@ -43,6 +43,11 @@ def _read_embedded_style_map(file_stream: BinaryIO) -> Optional[str]:
 class DocxConverter(HtmlConverter):
     """
     Converts DOCX files to Markdown. Style information (e.g., headings) and tables are preserved where possible.
+
+    Word computes the numbers of automatically numbered headings when it displays a
+    document, so they are not part of the converted text. Pass
+    docx_heading_numbers=True to convert() to include them. Numbers that cannot be
+    determined reliably are left out.
     """
 
     def __init__(self):
@@ -88,7 +93,9 @@ class DocxConverter(HtmlConverter):
             )
 
         pre_process_stream = pre_process_docx(
-            file_stream, archive_limits=kwargs.pop("archive_limits", None)
+            file_stream,
+            archive_limits=kwargs.pop("archive_limits", None),
+            heading_numbers=kwargs.pop("docx_heading_numbers", False),
         )
 
         caller_style_map = kwargs.get("style_map")

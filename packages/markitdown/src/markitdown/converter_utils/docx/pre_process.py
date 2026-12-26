@@ -1,7 +1,8 @@
 import struct
 import zipfile
+from functools import partial
 from io import BytesIO
-from typing import BinaryIO, Optional
+from typing import BinaryIO, Callable, Optional
 from defusedxml import ElementTree as ET
 
 from bs4 import BeautifulSoup, Tag
@@ -249,8 +250,20 @@ def _pre_process_styles(content: bytes) -> bytes:
     return etree.tostring(root.getroottree(), encoding="utf-8", xml_declaration=True)
 
 
+def _pre_process_heading_numbers(
+    content: bytes, *, numbering: bytes, styles: Optional[bytes]
+) -> bytes:
+    # lxml is only installed with the optional dependencies for DOCX files.
+    from .numbering import add_heading_numbers
+
+    return add_heading_numbers(content, numbering, styles)
+
+
 def pre_process_docx(
-    input_docx: BinaryIO, *, archive_limits: Optional[ArchiveLimits] = None
+    input_docx: BinaryIO,
+    *,
+    archive_limits: Optional[ArchiveLimits] = None,
+    heading_numbers: bool = False,
 ) -> BinaryIO:
     """
     Pre-processes a DOCX file with provided steps.
@@ -261,6 +274,7 @@ def pre_process_docx(
 
     Args:
         input_docx (BinaryIO): A binary input stream representing the DOCX file.
+        heading_numbers (bool, optional): If True, write the automatic numbers of headings into their text. Defaults to False.
 
     Returns:
         BinaryIO: A binary output stream representing the processed DOCX file.
@@ -270,7 +284,7 @@ def pre_process_docx(
 
     output_docx = BytesIO()
     # The pre-processing steps to apply to each file in the .docx
-    pre_process_enable_files = {
+    pre_process_enable_files: dict[str, tuple[Callable[[bytes], bytes], ...]] = {
         "word/document.xml": (_pre_process_strike, _pre_process_math),
         "word/footnotes.xml": (_pre_process_strike, _pre_process_math),
         "word/endnotes.xml": (_pre_process_strike, _pre_process_math),
@@ -281,13 +295,39 @@ def pre_process_docx(
             output_docx, mode="w", compression=zipfile.ZIP_DEFLATED
         ) as zip_output:
             zip_output.comment = zip_input.comment
-            for entry in zip_input.infolist():
+            entries = zip_input.infolist()
+            # Members that were read ahead, so that they count towards the
+            # archive limits only once
+            contents: dict[int, bytes] = {}
+            if heading_numbers:
+                parts = {entry.filename: entry for entry in entries}
+                numbering = parts.get("word/numbering.xml")
+                styles = parts.get("word/styles.xml")
+                if numbering is not None and "word/document.xml" in parts:
+                    contents[id(numbering)] = zip_input.read_bytes(numbering)
+                    if styles is not None:
+                        contents[id(styles)] = zip_input.read_bytes(styles)
+                    pre_process_enable_files["word/document.xml"] = (
+                        partial(
+                            _pre_process_heading_numbers,
+                            numbering=contents[id(numbering)],
+                            styles=contents.get(id(styles)),
+                        ),
+                        *pre_process_enable_files["word/document.xml"],
+                    )
+            for entry in entries:
                 name = entry.filename
+                content = contents.pop(id(entry), None)
                 if name not in pre_process_enable_files:
+                    if content is not None:
+                        zip_output.writestr(name, content)
+                        continue
                     with zip_output.open(name, "w") as destination:
                         zip_input.copy_to(entry, destination)
                     continue
-                updated_content = zip_input.read_bytes(entry)
+                updated_content = (
+                    zip_input.read_bytes(entry) if content is None else content
+                )
                 # Each step is applied independently, so one failing step does
                 # not discard the results of the others.
                 for pre_process_step in pre_process_enable_files.get(name, ()):

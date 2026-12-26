@@ -26,7 +26,7 @@ _CANDIDATE_DELIMITERS = (",", ";", "\t")
 
 # Some producers, Excel among them, write a "sep=" line ahead of the header to
 # declare the separator. Excel honours it and hides the line.
-_SEP_DIRECTIVE_RE = re.compile(r"^sep=(.)\r?\n", re.IGNORECASE)
+_SEP_DIRECTIVE_RE = re.compile(r"^sep=([^\r\n])(?:\r\n?|\n)", re.IGNORECASE)
 
 # How much of the file the detection looks at. A separator that holds for the
 # first rows holds for the file; reading all of a large export to decide would
@@ -45,14 +45,16 @@ def _consistent_column_count(content: str, delimiter: str) -> int:
     """
     count = 0
     reader = csv.reader(io.StringIO(content, newline=""), delimiter=delimiter)
-    for index, row in enumerate(reader):
-        if index >= _DETECTION_SAMPLE_ROWS:
-            break
+    sampled = 0
+    for row in reader:
         if not row:  # a blank line says nothing about the separator
             continue
         if count and len(row) != count:
             return 0
         count = len(row)
+        sampled += 1
+        if sampled >= _DETECTION_SAMPLE_ROWS:
+            break
     return count if count > 1 else 0
 
 

@@ -1672,6 +1672,18 @@ def _linked(index: int, style: str) -> str:
     return _level(index, extra=f'<w:pStyle w:val="{style}"/>')
 
 
+def _restart(level: int) -> str:
+    return f'<w:lvlRestart w:val="{level}"/>'
+
+
+def _replacing_num(num_id: int, level: str, overrides: str = "") -> str:
+    """An instance of definition 0 that replaces level 1."""
+    return (
+        f'<w:num w:numId="{num_id}"><w:abstractNumId w:val="0"/>'
+        f'<w:lvlOverride w:ilvl="1">{level}</w:lvlOverride>{overrides}</w:num>'
+    )
+
+
 _HEADING_STYLES = "".join(_style(f"Heading{i}", f"heading {i}") for i in (1, 2, 3))
 _DECIMAL = _abstract(0, _level(0), _level(1), _level(2))
 _LINKED = _abstract(0, *(_linked(i, f"Heading{i + 1}") for i in range(3)))
@@ -1879,6 +1891,95 @@ def test_heading_numbers_are_off_by_default() -> None:
             + "</w:lvlOverride></w:num>",
             "1 IV) V) 6",
             id="replacement-level-start-wins",
+        ),
+        pytest.param(
+            [(1, 2), (1, 1), (2, 1), (1, 2), (2, 2), (1, 1), (2, 2)],
+            _DECIMAL + _num(1) + _replacing_num(2, _level(1, start=5)),
+            "1 2 2.1 3 3.5 4 4.1",
+            id="replacement-level-start-applies-after-restart",
+        ),
+        pytest.param(
+            # Word does not apply the w:lvlRestart of a replacement ...
+            [(1, 2), (2, 2), (2, 2), (1, 2), (2, 2)],
+            _DECIMAL + _replacing_num(2, _level(1, "upperRoman", extra=_restart(0))),
+            "1 1.I 1.II 2 2.I",
+            id="replacement-level-restart-is-ignored",
+        ),
+        pytest.param(
+            # ... and ignores all overrides of the instance if it is not valid.
+            [(1, 2), (2, 2), (2, 2), (1, 2), (2, 2)],
+            _DECIMAL
+            + _replacing_num(
+                2,
+                _level(1, "upperRoman", extra=_restart(1)),
+                '<w:lvlOverride w:ilvl="0"><w:startOverride w:val="5"/>'
+                "</w:lvlOverride>",
+            ),
+            "1 1.1 1.2 2 2.1",
+            id="replacement-level-with-invalid-restart-is-ignored",
+        ),
+        pytest.param(
+            [(1, 1), (2, 1), (1, 2), (2, 2), (1, 2)],
+            _DECIMAL
+            + _num(1)
+            + _replacing_num(
+                2,
+                _level(1, start=9),
+                '<w:lvlOverride w:ilvl="2"><w:startOverride w:val="5"/>'
+                "</w:lvlOverride>",
+            ),
+            "1 1.1 2 2.9 3",
+            id="start-override-applies-to-replacement-levels",
+        ),
+        pytest.param(
+            [(1, 2), (2, 2), (3, 2), (1, 2)],
+            _DECIMAL
+            + _replacing_num(
+                2,
+                _level(1, "upperRoman"),
+                '<w:lvlOverride w:ilvl="0"><w:startOverride w:val="5"/>'
+                "</w:lvlOverride>",
+            ),
+            "|5.I|5.I.1|",
+            id="override-without-level-has-no-number-next-to-replacement",
+        ),
+        pytest.param(
+            [(1, 2), (3, 2), (2, 2)],
+            _DECIMAL + _replacing_num(2, _level(1, start=5)),
+            "1 1.5.1 1.6",
+            id="skipped-replacement-level",
+        ),
+        pytest.param(
+            # Word continues with 1.6, but only after displaying 1.1.1.
+            [(3, 2), (2, 2), (1, 2), (2, 2)],
+            _DECIMAL + _replacing_num(2, _level(1, start=5)),
+            "||2|2.5",
+            id="skipped-replacement-level-before-restart",
+        ),
+        pytest.param(
+            [(1, 1), (2, 1), (2, 1), (1, 1), (2, 1)],
+            _abstract(0, _level(0), _level(1, extra=_restart(9))) + _num(1),
+            "1 1.1 1.2 2 2.3",
+            id="restart-out-of-range-is-never",
+        ),
+        pytest.param(
+            [(1, 2), (2, 2), (2, 2), (1, 2), (2, 2)],
+            _abstract(0, _level(0), _level(1, extra=_restart(0)))
+            + _replacing_num(2, _level(1)),
+            "1 1.1 1.2 2 2.3",
+            id="replacement-level-keeps-abstract-restart",
+        ),
+        pytest.param(
+            [(1, 1), (2, 1), (1, 1), (2, 1)],
+            _abstract(0, _level(0, extra=_restart(1)), _level(1)) + _num(1),
+            "1 1.1 2 2.1",
+            id="restart-of-first-level-is-ignored",
+        ),
+        pytest.param(
+            [(2, 2), (2, 2), (1, 2), (2, 2)],
+            _DECIMAL + _replacing_num(2, _level(1, start=5)),
+            "1.1 1.2 2 2.5",
+            id="replacement-level-start-does-not-apply-before-restart",
         ),
     ],
 )
@@ -2236,9 +2337,6 @@ def test_heading_number_text_is_literal() -> None:
             _level(0).replace('w:start w:val="1"', 'w:start w:val="x"'),
             id="invalid-start",
         ),
-        pytest.param(
-            _level(0, extra='<w:lvlRestart w:val="1"/>'), id="invalid-restart"
-        ),
         pytest.param("", id="missing-level"),
     ],
 )
@@ -2264,6 +2362,20 @@ def test_invalid_start_override_is_not_guessed(start: str) -> None:
     assert _heading_lines(markdown) == ["1 a", "b", "c", "d", "e"]
 
 
+@pytest.mark.parametrize("level, restart", [(1, 1), (1, 2), (2, 2), (2, 3)])
+def test_restart_after_the_preceding_level_has_no_number(
+    level: int, restart: int
+) -> None:
+    # The preceding level is the default, but Word shows no number at all if the
+    # abstract definition spells it out.
+    levels = [
+        _level(i, extra=_restart(restart) if i == level else "") for i in (0, 1, 2)
+    ]
+    body = "".join(_heading(i, "x") for i in range(1, level + 2)) + _heading(1, "y")
+    markdown = _convert_numbered(_numbered_docx(body, _abstract(0, *levels) + _num(1)))
+    assert _heading_lines(markdown) == ["1 x", "1.1 x"][:level] + ["x", "2 y"]
+
+
 def test_unreliable_parent_number_is_not_guessed() -> None:
     numbering = _abstract(
         0, _level(0, "ordinalText"), _level(1), _level(2, text="(%3)")
@@ -2277,7 +2389,7 @@ def _assert_not_numbered(stream: BinaryIO) -> None:
     """Check that the option has no effect on the document passed to Mammoth."""
     default = pre_process_docx(stream).read()
     stream.seek(0)
-    enabled = pre_process_docx(stream, heading_numbers=True).read()
+    enabled = pre_process_docx(stream, number_marker="#").read()
     stream.seek(0)
     assert _docx_parts(enabled) == _docx_parts(default)
 
@@ -2340,13 +2452,74 @@ def test_heading_numbers_preserve_equations_images_links_and_tables() -> None:
     assert numbered == default.replace("# a", "# 1 a", 1)
 
 
+@pytest.mark.parametrize("embedded", [False, True])
+@pytest.mark.parametrize(
+    "style_map, expected",
+    [
+        # A list has its own numbers.
+        ("p.Heading1 => ol > li:fresh", "1. a\n\n## 1.1 b\n\n1. c"),
+        ("p[style-name='heading 1'] => ul > li:fresh", "* a\n\n## 1.1 b\n\n* c"),
+        ("p.Heading1 => ol > li > h1:fresh", "1. # a\n\n## 1.1 b\n\n1. # c"),
+        ("p.Heading1 => ul > li > h1:fresh", "* # 1 a\n\n## 1.1 b\n\n* # 2 c"),
+        ("p.Heading1 => p:fresh", "a\n\n## 1.1 b\n\nc"),
+        ("p.Heading1 => !", "## 1.1 b"),
+        ("p.Heading1 => h4:fresh", "#### 1 a\n\n## 1.1 b\n\n#### 2 c"),
+        ("p.Heading1 => div.part > h1:fresh", "# 1 a\n\n## 1.1 b\n\n# 2 c"),
+        ("p:unordered-list(1) => h2:fresh", "# 1 a\n\n## 1.1 b\n\n# 2 c"),
+    ],
+)
+def test_heading_numbers_follow_the_style_map(
+    style_map: str, expected: str, embedded: bool
+) -> None:
+    body = _heading(1, "a") + _heading(2, "b") + _heading(1, "c")
+    stream = _numbered_docx(body, _DECIMAL + _num(1))
+    if embedded:
+        mammoth.embed_style_map(stream, style_map)
+        stream.seek(0)
+        assert _convert_numbered(stream) == expected
+    else:
+        assert _convert_numbered(stream, style_map=style_map) == expected
+
+
+def test_heading_numbers_with_caller_and_embedded_style_maps() -> None:
+    stream = _numbered_docx(_heading(1, "a"), _DECIMAL + _num(1))
+    mammoth.embed_style_map(stream, "p.Heading1 => ol > li:fresh")
+    stream.seek(0)
+    assert _convert_numbered(stream) == "1. a"
+    stream.seek(0)
+    assert _convert_numbered(stream, style_map="p.Heading1 => h2:fresh") == "## 1 a"
+
+
+def test_heading_numbers_of_custom_styles_mapped_to_headings() -> None:
+    styles = _HEADING_STYLES + _style("Clause", "Clause")
+    body = _styled("Clause", _text("a"), _num_pr(1, 0)) + _heading(1, "b")
+    stream = _numbered_docx(body, _DECIMAL + _num(1), styles)
+    without = _convert_numbered(stream)
+    assert _heading_lines(without) == ["2 b"] and "a" in without
+    stream.seek(0)
+    markdown = _convert_numbered(stream, style_map="p.Clause => h2:fresh")
+    assert markdown == "## 1 a\n\n# 2 b"
+
+
+def test_numbered_lists_are_not_affected_by_heading_numbers() -> None:
+    drawing = "<w:r><w:pict/></w:r>"  # Nothing that could be converted
+    items = [_text("x"), drawing, _image(), "<w:r><w:br/></w:r>", _text(" ")]
+    body = "".join(
+        _paragraph(f"<w:pPr>{_num_pr(1, 0)}</w:pPr>{item}") for item in items
+    )
+    stream = _numbered_docx(body, _DECIMAL + _num(1))
+    default = _convert_numbered(stream, docx_heading_numbers=False)
+    stream.seek(0)
+    assert _convert_numbered(stream) == default
+
+
 def test_heading_numbers_do_not_alter_other_parts_or_unnumbered_documents() -> None:
     with (_FILES / "test.docx").open("rb") as stream:
         _assert_not_numbered(stream)
     with (_FILES / "numbered_headings.docx").open("rb") as stream:
         default = _docx_parts(pre_process_docx(stream).read())
         stream.seek(0)
-        enabled = _docx_parts(pre_process_docx(stream, heading_numbers=True).read())
+        enabled = _docx_parts(pre_process_docx(stream, number_marker="#").read())
     assert [a[0] for a, b in zip(default, enabled) if a != b] == ["word/document.xml"]
 
 
@@ -2377,7 +2550,7 @@ def test_heading_numbers_read_each_part_once_within_archive_limits() -> None:
         pre_process_docx(stream())
         default_bytes = budget.bytes_read
     with archive_context(_limits(max_total_bytes=10 * total)) as budget:
-        pre_process_docx(stream(), heading_numbers=True)
+        pre_process_docx(stream(), number_marker="#")
         assert budget.bytes_read == default_bytes == total
 
     with pytest.raises(ArchiveLimitExceeded, match="member size"):

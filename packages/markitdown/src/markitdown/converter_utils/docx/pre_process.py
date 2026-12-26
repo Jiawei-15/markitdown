@@ -250,20 +250,20 @@ def _pre_process_styles(content: bytes) -> bytes:
     return etree.tostring(root.getroottree(), encoding="utf-8", xml_declaration=True)
 
 
-def _pre_process_heading_numbers(
-    content: bytes, *, numbering: bytes, styles: Optional[bytes]
+def _pre_process_numbers(
+    content: bytes, *, numbering: bytes, styles: Optional[bytes], marker: str
 ) -> bytes:
     # lxml is only installed with the optional dependencies for DOCX files.
-    from .numbering import add_heading_numbers
+    from .numbering import add_numbers
 
-    return add_heading_numbers(content, numbering, styles)
+    return add_numbers(content, numbering, styles, marker)
 
 
 def pre_process_docx(
     input_docx: BinaryIO,
     *,
     archive_limits: Optional[ArchiveLimits] = None,
-    heading_numbers: bool = False,
+    number_marker: Optional[str] = None,
 ) -> BinaryIO:
     """
     Pre-processes a DOCX file with provided steps.
@@ -274,7 +274,7 @@ def pre_process_docx(
 
     Args:
         input_docx (BinaryIO): A binary input stream representing the DOCX file.
-        heading_numbers (bool, optional): If True, write the automatic numbers of headings into their text. Defaults to False.
+        number_marker (str, optional): If given, write automatic paragraph numbers into the text, each between two of these markers.
 
     Returns:
         BinaryIO: A binary output stream representing the processed DOCX file.
@@ -299,7 +299,7 @@ def pre_process_docx(
             # Members that were read ahead, so that they count towards the
             # archive limits only once
             contents: dict[int, bytes] = {}
-            if heading_numbers:
+            if number_marker is not None:
                 parts = {entry.filename: entry for entry in entries}
                 numbering = parts.get("word/numbering.xml")
                 styles = parts.get("word/styles.xml")
@@ -309,9 +309,10 @@ def pre_process_docx(
                         contents[id(styles)] = zip_input.read_bytes(styles)
                     pre_process_enable_files["word/document.xml"] = (
                         partial(
-                            _pre_process_heading_numbers,
+                            _pre_process_numbers,
                             numbering=contents[id(numbering)],
                             styles=contents.get(id(styles)),
+                            marker=number_marker,
                         ),
                         *pre_process_enable_files["word/document.xml"],
                     )

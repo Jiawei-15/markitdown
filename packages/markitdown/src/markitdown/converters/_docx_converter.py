@@ -3,6 +3,7 @@ import io
 from warnings import warn
 
 from typing import BinaryIO, Any, Optional
+from uuid import uuid4
 
 from ._html_converter import HtmlConverter
 from ..converter_utils.docx.pre_process import pre_process_docx
@@ -46,8 +47,9 @@ class DocxConverter(HtmlConverter):
 
     Word computes the numbers of automatically numbered headings when it displays a
     document, so they are not part of the converted text. Pass
-    docx_heading_numbers=True to convert() to include them. Numbers that cannot be
-    determined reliably are left out.
+    docx_heading_numbers=True to convert() to include them. This applies to all
+    paragraphs that the style map turns into headings, except inside ordered lists.
+    Numbers that cannot be determined reliably are left out.
     """
 
     def __init__(self):
@@ -92,10 +94,13 @@ class DocxConverter(HtmlConverter):
                 _dependency_exc_info[2]
             )
 
+        number_marker = (
+            uuid4().hex if kwargs.pop("docx_heading_numbers", False) else None
+        )
         pre_process_stream = pre_process_docx(
             file_stream,
             archive_limits=kwargs.pop("archive_limits", None),
-            heading_numbers=kwargs.pop("docx_heading_numbers", False),
+            number_marker=number_marker,
         )
 
         caller_style_map = kwargs.get("style_map")
@@ -125,6 +130,11 @@ class DocxConverter(HtmlConverter):
             include_embedded_style_map=False,
             **mammoth_kwargs,
         ).value
+
+        if number_marker is not None:
+            from ..converter_utils.docx.numbering import keep_heading_numbers
+
+            html_result = keep_heading_numbers(html_result, number_marker)
 
         if image_adapter is not None:
             html_result = image_adapter.replace_images(html_result)

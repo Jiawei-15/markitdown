@@ -11,6 +11,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Iterable, Iterator, NamedTuple, Optional
 
+from bs4 import BeautifulSoup, Tag
 from lxml import etree
 
 _W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
@@ -24,9 +25,7 @@ _MAX_STYLE_DEPTH = 100
 _MAX_LETTER_VALUE = 26 * 30  # Word starts again at "A" after thirty letters
 
 _HEADING_NAME = re.compile(r"heading [1-9]", re.IGNORECASE)
-# The paragraph styles that Mammoth's default style map renders as headings
-_RENDERED_HEADING_ID = re.compile(r"Heading[1-6]?")
-_RENDERED_HEADING_NAME = re.compile(r"heading(?: [1-6])?", re.IGNORECASE)
+_HEADING_TAG = re.compile(r"h[1-6]")
 
 
 # Number formats
@@ -184,6 +183,8 @@ class _Level:
         self.start: Optional[int] = 0
         if element.find(_W + "start") is not None:
             self.start = _start_value(element, "start")
+        # The start before any level above has advanced
+        self.first_start = self.start
 
         self.number_format = _value(element, "numFmt") or "decimal"
         if element.find(_MC + "AlternateContent") is not None:
@@ -195,20 +196,24 @@ class _Level:
         self.is_legal = _is_on(element, "isLgl")
         self.separator = "" if _value(element, "suff") == "nothing" else " "
 
-        # Advancing any level before this one restarts it.
+        # Advancing any level before this one restarts it. Word shows no number if
+        # w:lvlRestart does not name a level above the preceding one, although
+        # the preceding level is the default.
         self.restart_before = index
-        valid = True
-        if element.find(_W + "lvlRestart") is not None:
+        self.has_valid_restart = True
+        if index > 0 and element.find(_W + "lvlRestart") is not None:
             restart = _integer(_value(element, "lvlRestart"))
-            valid = restart is not None and 0 <= restart < max(index, 1)
-            self.restart_before = restart or 0
+            if restart is None or index <= restart < _LEVEL_COUNT - 1:
+                self.has_valid_restart = False
+                self.start = self.first_start = None
+            else:
+                self.restart_before = restart if 0 <= restart < index else 0
 
         # Split "%1.%2" into ["", "1", ".", "2", ""].
         self.parts = re.split(r"%([1-9])", self.text)
         literals = "".join(self.parts[::2])
         self.is_valid = (
-            valid
-            and self.start is not None
+            self.start is not None
             and len(self.text) <= _MAX_LABEL_LENGTH
             # A percent sign that is not a placeholder is literal only at the end.
             and "%" not in literals[:-1]
@@ -216,6 +221,14 @@ class _Level:
         )
         # Private use characters only have a meaning in a particular symbol font.
         self.is_readable = not re.search("[\ue000-\uf8ff]", literals)
+
+    def replace(self, original: Optional["_Level"], index: int) -> None:
+        """
+        Take the place of a level of the abstract definition. Word applies the new
+        w:start only once a level above has advanced, and the new w:lvlRestart never.
+        """
+        self.first_start = 0 if original is None else original.first_start
+        self.restart_before = index if original is None else original.restart_before
 
 
 def _parse_levels(parent: etree._Element) -> dict[int, _Level]:
@@ -235,9 +248,6 @@ class _Instance:
     levels: dict[int, _Level]
     # The values of w:startOverride, or None if invalid
     overrides: dict[int, Optional[int]]
-    # Levels redefined with another w:start but without w:startOverride. They
-    # continue the sequence, but it is not known where they would start one.
-    unclear_starts: set[int]
 
 
 class _StyleNumbering(NamedTuple):
@@ -337,29 +347,34 @@ class _Definitions:
         if base is None:
             return None
 
-        levels = dict(base)
-        overrides: dict[int, Optional[int]] = {}
-        unclear_starts = set()
+        starts: dict[int, Optional[int]] = {}
+        levels: dict[int, Optional[_Level]] = {}
         for override in element.findall(_W + "lvlOverride"):
             index = _integer(override.get(_W + "ilvl"))
             if index is None or not 0 <= index < _LEVEL_COUNT:
                 continue
-            replacement = _parse_levels(override).get(index)
-            if replacement is not None:
-                levels[index] = replacement
+            levels[index] = level = _parse_levels(override).get(index)
+            if level is not None and not level.has_valid_restart:
+                # Word then ignores everything that the instance overrides.
+                return _Instance(abstract_id, base, {})
             if override.find(_W + "startOverride") is not None:
-                overrides[index] = (
-                    _start_value(override, "startOverride")
-                    if replacement is None
-                    else replacement.start
-                )
-            elif (
-                replacement is not None
-                and index in base
-                and replacement.start != base[index].start
-            ):
-                unclear_starts.add(index)
-        return _Instance(abstract_id, levels, overrides, unclear_starts)
+                starts[index] = _start_value(override, "startOverride")
+
+        if not any(levels.values()):
+            return _Instance(abstract_id, base, starts)
+
+        # Once a level is replaced, Word treats overrides without a w:lvl as if
+        # they had an empty one. A w:startOverride then makes every new level
+        # start again, at its own w:start.
+        merged = dict(base)
+        for index, level in levels.items():
+            if level is None:
+                level = _Level(etree.Element(_W + "lvl"), index)
+            elif starts:
+                starts[index] = level.start
+            level.replace(base.get(index), index)
+            merged[index] = level
+        return _Instance(abstract_id, merged, starts)
 
     def _read_abstract(
         self, abstract_id: str, *, is_linked: bool
@@ -388,13 +403,13 @@ class _Counter:
     """
     The current numbers of one abstract definition, shared by all its instances.
 
-    A level is absent from ``values`` until it is used, and None if its number is
-    not known. ``starts`` holds the starting values set by the instance that last
-    restarted a level, with the levels whose value came from an override.
+    A level is absent from ``values`` until it is used. ``starts`` holds the values
+    that levels begin with, set by the instance that last restarted them. Numbers
+    that are not known are None.
     """
 
     values: dict[int, Optional[int]] = field(default_factory=dict)
-    starts: dict[int, tuple[Optional[int], bool]] = field(default_factory=dict)
+    starts: dict[int, Optional[int]] = field(default_factory=dict)
     # Instances that have restarted a level, which they do only once
     restarted: set[str] = field(default_factory=set)
     # Levels that kept their number while a level above them advanced
@@ -411,7 +426,7 @@ class _Counter:
             value = self.values[index]
             self.values[index] = None if value is None else value + 1
         else:
-            self.values[index] = self._start(instance, index)[0]
+            self.values[index] = self._start(instance, index)
 
         self.kept.discard(index)
 
@@ -420,14 +435,17 @@ class _Counter:
             if skipped in self.kept:
                 # What Word shows for such a level until it is used is unclear.
                 self.values[skipped] = None
-            if skipped in self.values or skipped not in instance.levels:
+            level = instance.levels.get(skipped)
+            if skipped in self.values or level is None:
                 continue
-            start, is_override = self._start(instance, skipped)
-            has_custom_restart = instance.levels[skipped].restart_before != skipped
+            start = self._start(instance, skipped)
             # Word is not consistent about these special cases.
-            if is_override or skipped in overrides or has_custom_restart:
-                start = None
-            self.values[skipped] = start
+            is_special = (
+                start != level.start
+                or skipped in overrides
+                or level.restart_before != skipped
+            )
+            self.values[skipped] = None if is_special else start
 
         for deeper in range(index + 1, _LEVEL_COUNT):
             level = instance.levels.get(deeper)
@@ -437,28 +455,29 @@ class _Counter:
                 self.kept.discard(deeper)
             elif index < level.restart_before:
                 self.values.pop(deeper, None)
-                self.starts[deeper] = self._own_start(instance, deeper)
+                self.starts[deeper] = overrides.get(deeper, level.start)
                 self.kept.discard(deeper)
             elif deeper in self.values:
                 self.kept.add(deeper)
+            elif level.restart_before > 0:
+                # It is not clear which of several instances Word uses here.
+                start = self._start(instance, deeper)
+                is_same = start == overrides.get(deeper, level.start)
+                self.starts[deeper] = start if is_same else None
 
     def invalidate(self, index: int) -> None:
         """Forget the numbers that may depend on a level that cannot be counted."""
         for deeper in range(index, _LEVEL_COUNT):
             self.values[deeper] = None
 
-    def _start(self, instance: _Instance, index: int) -> tuple[Optional[int], bool]:
-        return self.starts.get(index) or self._own_start(instance, index)
-
-    @staticmethod
-    def _own_start(instance: _Instance, index: int) -> tuple[Optional[int], bool]:
+    def _start(self, instance: _Instance, index: int) -> Optional[int]:
+        if index in self.starts:
+            return self.starts[index]
         level = instance.levels[index]
-        if index in instance.unclear_starts:
-            return None, True
         # A level that never restarts is not affected by later restarts either.
         if index in instance.overrides and level.restart_before > 0:
-            return instance.overrides[index], True
-        return level.start, False
+            return instance.overrides[index]
+        return level.first_start
 
 
 class ParagraphNumbering:
@@ -678,19 +697,20 @@ def _has_content(paragraph: etree._Element, *, visible_only: bool = False) -> bo
     return False
 
 
-def add_heading_numbers(
-    document: bytes, numbering: bytes, styles: Optional[bytes] = None
+def add_numbers(
+    document: bytes, numbering: bytes, styles: Optional[bytes], marker: str
 ) -> bytes:
     """
-    Write the automatic numbers of headings into their text.
+    Write automatic paragraph numbers into the text, each between two markers.
 
-    Only paragraphs that Mammoth converts to headings by default are changed, but
-    all paragraphs are counted, because they can share a sequence with headings.
+    Which paragraphs become headings depends on the style map, so that is left to
+    Mammoth. Pass its output to ``keep_heading_numbers``.
 
     Args:
         document (bytes): The content of word/document.xml.
         numbering (bytes): The content of word/numbering.xml.
         styles (bytes, optional): The content of word/styles.xml.
+        marker (str): Text that does not occur in the document.
 
     Returns:
         bytes: The updated document, or the original bytes if nothing is numbered.
@@ -724,18 +744,13 @@ def add_heading_numbers(
         # Word displays a paragraph with a hidden mark and the next one in one line,
         # which has the label of the first. The second is counted all the same.
         is_continuation, is_continued = is_continued, has_hidden_mark
-        if (
-            label is None
-            or is_continuation
-            or not _is_rendered_heading(properties, labels.styles)
-            or not any(map(_has_content, paragraphs))
-        ):
+        if label is None or is_continuation or not any(map(_has_content, paragraphs)):
             continue
 
         run = etree.Element(_W + "r")
         text = etree.SubElement(run, _W + "t")
         text.set(_XML_SPACE, "preserve")
-        text.text = label
+        text.text = marker + label + marker
         first = paragraphs[0]
         first.insert(0 if first.find(_W + "pPr") is None else 1, run)
         changed = True
@@ -745,15 +760,36 @@ def add_heading_numbers(
     return etree.tostring(root.getroottree(), encoding="utf-8", xml_declaration=True)
 
 
-def _is_rendered_heading(properties: Optional[etree._Element], styles: _Styles) -> bool:
-    style_id = _value(properties, "pStyle")
-    if style_id is None:
-        return False
-    if _RENDERED_HEADING_ID.fullmatch(style_id):
-        return True
-    style = styles.paragraph(style_id)
-    return (
-        style is not None
-        and style.id == style_id
-        and _RENDERED_HEADING_NAME.fullmatch(style.name) is not None
-    )
+def keep_heading_numbers(html: str, marker: str) -> str:
+    """
+    Remove the markers written by ``add_numbers``, and the numbers between them
+    unless they are part of a heading. A heading in an ordered list keeps only the
+    number of the list item.
+    """
+    if marker not in html:
+        return html
+    soup = BeautifulSoup(html, "html.parser")
+    pattern = re.compile(f"{re.escape(marker)}(.*?){re.escape(marker)}", re.DOTALL)
+    for text in soup.find_all(string=pattern):
+        heading = text.find_parent(_HEADING_TAG)
+        is_numbered = (
+            heading is not None
+            and text.find_parent("ol") is None
+            and (pattern.sub("", heading.get_text()).strip() or heading.find("img"))
+        )
+        parent = text.parent
+        remaining = pattern.sub(r"\1" if is_numbered else "", text)
+        if remaining:
+            text.replace_with(remaining)
+            continue
+        text.extract()
+        # Mammoth leaves out empty elements, except for table cells.
+        while (
+            isinstance(parent, Tag)
+            and parent.parent is not None
+            and not parent.contents
+            and parent.name not in ("td", "th")
+        ):
+            empty, parent = parent, parent.parent
+            empty.extract()
+    return str(soup)
